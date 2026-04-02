@@ -11,12 +11,12 @@ function isAuthenticated(): boolean {
   return token === password;
 }
 
-export default function AdminPage() {
+export default async function AdminPage() {
   if (!isAuthenticated()) {
     redirect("/admin/login");
   }
 
-  const reports = getAllReports();
+  const reports = await getAllReports();
 
   const now = Date.now();
   const oneDayAgo = now - 24 * 60 * 60 * 1000;

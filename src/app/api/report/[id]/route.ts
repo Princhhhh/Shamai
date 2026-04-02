@@ -6,7 +6,7 @@ export async function GET(
   { params }: { params: { id: string } }
 ) {
   const { id } = params;
-  const report = getReport(id);
+  const report = await getReport(id);
   if (!report) {
     return NextResponse.json({ error: "Report not found" }, { status: 404 });
   }

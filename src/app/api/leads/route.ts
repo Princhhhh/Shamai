@@ -18,14 +18,14 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { reportId, name, phone } = LeadSchema.parse(body);
 
-    const report = getReport(reportId);
+    const report = await getReport(reportId);
     const address = report?.propertyData?.address ?? "לא ידוע";
 
     // Send email
     await sendLeadEmail({ name, phone, address, reportId });
 
     // Mark lead captured in storage
-    markLeadCaptured(reportId);
+    await markLeadCaptured(reportId);
 
     return NextResponse.json({ success: true, reportId });
   } catch (err) {
