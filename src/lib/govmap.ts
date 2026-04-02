@@ -91,7 +91,7 @@ async function geocodeToITM(
 ): Promise<{ x: number; y: number } | null> {
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    const timeout = setTimeout(() => controller.abort(), 4000);
 
     const res = await fetch(`${GOVMAP_BASE}/api/search-service/autocomplete`, {
       method: "POST",
@@ -141,8 +141,8 @@ async function fetchNearbyPolygons(
   y: number,
   radius: number = 200
 ): Promise<PolygonEntry[]> {
-  // Try progressively larger radii until we get enough polygons, but cap to avoid timeouts
-  const radii = [radius, 200, 300].filter(r => r <= 300);
+  // Single attempt — tight timeout to stay within Vercel's 60s function limit
+  const radii = [radius];
   for (const r of radii) {
     try {
       const controller = new AbortController();
@@ -179,7 +179,7 @@ async function fetchDealsForPolygon(
 ): Promise<GovmapDeal[]> {
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), 5000);
 
     const res = await fetch(
       `${GOVMAP_BASE}/api/real-estate/street-deals/${polygonId}?limit=${limit}&offset=0`,
@@ -318,14 +318,13 @@ export async function fetchGovmapTransactions(
   const totalDeals = polygons.reduce((s, p) => s + parseInt(p.dealscount || "0"), 0);
   console.log(`Govmap: ${polygons.length} polygons, ${totalDeals} total deals within ${radius}m`);
 
-  // Step 3: Select top polygons by deal count to stay within time budget
-  // Fetch at most 20 polygons — enough to get 50-200 real transactions
+  // Step 3: Select top polygons by deal count — cap at 10 to keep Govmap ≤8s total
   const topPolygons = polygons
     .filter((p) => parseInt(p.dealscount || "0") >= 1)
     .sort((a, b) => parseInt(b.dealscount) - parseInt(a.dealscount))
-    .slice(0, 20);
+    .slice(0, 10);
 
-  // Step 4: Fetch deals in parallel (limit=30 per polygon to get enough recent data)
+  // Step 4: Fetch deals in parallel (5s per polygon, all parallel)
   const dealArrays = await Promise.all(
     topPolygons.map((p) => fetchDealsForPolygon(p.polygon_id, 30))
   );

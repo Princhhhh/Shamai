@@ -104,37 +104,20 @@ export async function POST(req: NextRequest) {
     // Fetch all data in parallel (best-effort) — each has a hard timeout
     const [transactions, priceIndex, localityData, planningData, amenities] =
       await Promise.all([
-        // Transactions: try Govmap (real NADLAN data) first, fall back to CKAN
+        // Transactions: Govmap (real NADLAN data) — strict 12s budget to stay within Vercel's 60s limit
         withTimeout(
-          (async () => {
-            // Govmap — real transactions by radius around geocoded address
-            const govmapTx: import("@/lib/utils").Transaction[] = await fetchGovmapTransactions({
-              address: propertyData.address,
-              city: propertyData.city,
-              minRooms: Math.floor(propertyData.rooms) - 1,
-              maxRooms: Math.ceil(propertyData.rooms) + 1,
-            }).catch(() => []);
-
-            if (govmapTx.length >= 3) {
-              dataSources.push("govmap.gov.il — עסקאות נדל\"ן NADLAN");
-              console.log(`Using ${govmapTx.length} Govmap transactions`);
-              return govmapTx;
-            }
-
-            // Fallback to CKAN / data.gov.il
-            console.warn("Govmap returned < 3 results, falling back to CKAN");
-            const ckanTx = await fetchRealEstateTransactions({
-              city: propertyData.city,
-              street: propertyData.street,
-              gush: propertyData.gush,
-              minRooms: Math.floor(propertyData.rooms) - 1,
-              maxRooms: Math.ceil(propertyData.rooms) + 1,
-            }).catch(() => []);
-            if (ckanTx.length > 0) dataSources.push("data.gov.il — עסקאות נדל\"ן");
+          fetchGovmapTransactions({
+            address: propertyData.address,
+            city: propertyData.city,
+            minRooms: Math.floor(propertyData.rooms) - 1,
+            maxRooms: Math.ceil(propertyData.rooms) + 1,
+          }).then((txs) => {
+            if (txs.length > 0) dataSources.push("govmap.gov.il — עסקאות נדל\"ן NADLAN");
             else missingData.push("עסקאות");
-            return ckanTx;
-          })(),
-          20000, [] as import("@/lib/utils").Transaction[]
+            console.log(`Govmap returned ${txs.length} transactions`);
+            return txs;
+          }).catch(() => { missingData.push("עסקאות"); return []; }),
+          14000, [] as import("@/lib/utils").Transaction[]
         ),
 
         withTimeout(
