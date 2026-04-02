@@ -8,6 +8,7 @@ import {
   fetchRealEstateTransactions,
   calculatePriceStats,
 } from "@/lib/datagovil";
+import { fetchGovmapTransactions } from "@/lib/govmap";
 import { fetchHousingPriceIndex, fetchLocalityData } from "@/lib/cbs";
 import { fetchPlanningData } from "@/lib/iplan";
 import { geocodeAddress, fetchNearbyAmenities } from "@/lib/googleplaces";
@@ -17,9 +18,9 @@ import { storeReport } from "@/lib/storage";
 import type { NearbyAmenities, LocalityData, PlanningData, HousingPriceIndex } from "@/lib/utils";
 
 const PropertySchema = z.object({
-  address: z.string().min(5),
-  city: z.string().min(1),
-  street: z.string().min(1),
+  address: z.string().min(5).max(500),
+  city: z.string().default(""),
+  street: z.string().default(""),
   houseNumber: z.string().optional().default(""),
   propertyType: z.enum(["דירה", "בית פרטי", "קוטג'", "פנטהאוז", "דירת גן", "נחלה", "משק חקלאי"]),
   purpose: z.enum(["מוכר", "קונה", "משקיע"]),
@@ -38,7 +39,7 @@ const PropertySchema = z.object({
   safeRoom: z.boolean().optional(),
   shelter: z.boolean().optional(),
   view: z.enum(["רגיל", "גינה", "עיר", "ים/נהר"]).optional(),
-  notes: z.string().optional(),
+  notes: z.string().max(2000).optional(),
   plotSize: z.number().min(0.1).max(1000).optional(),
   neighborhood: z.string().optional(),
   gush: z.string().optional(),
@@ -73,6 +74,14 @@ const emptyIndex = (): HousingPriceIndex => ({
   changePercent24m: 0,
 });
 
+// Wraps a promise with a hard timeout — resolves with fallback if exceeded
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  ]);
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
@@ -81,10 +90,10 @@ export async function POST(req: NextRequest) {
     const dataSources: string[] = [];
     const missingData: string[] = [];
 
-    // Geocode first (needed for amenities + neighborhood)
+    // Geocode first (needed for amenities + neighborhood) — 6s hard timeout
     let coords: { lat: number; lng: number; neighborhood?: string; district?: string } | null = null;
     try {
-      coords = await geocodeAddress(propertyData.address);
+      coords = await withTimeout(geocodeAddress(propertyData.address), 6000, null);
     } catch {
       console.warn("Geocoding failed");
     }
@@ -92,42 +101,75 @@ export async function POST(req: NextRequest) {
     // Neighborhood from geocoding or from form if user provided it
     const neighborhood = coords?.neighborhood ?? coords?.district ?? propertyData.neighborhood;
 
-    // Fetch all data in parallel (best-effort)
+    // Fetch all data in parallel (best-effort) — each has a hard timeout
     const [transactions, priceIndex, localityData, planningData, amenities] =
       await Promise.all([
-        fetchRealEstateTransactions({
-          city: propertyData.city,
-          street: propertyData.street,
-          gush: propertyData.gush,
-          minRooms: Math.floor(propertyData.rooms) - 1,
-          maxRooms: Math.ceil(propertyData.rooms) + 1,
-        }).then((t) => {
-          if (t.length > 0) dataSources.push("data.gov.il — עסקאות נדל\"ן");
-          else missingData.push("עסקאות");
-          return t;
-        }).catch(() => { missingData.push("עסקאות"); return []; }),
+        // Transactions: try Govmap (real NADLAN data) first, fall back to CKAN
+        withTimeout(
+          (async () => {
+            // Govmap — real transactions by radius around geocoded address
+            const govmapTx: import("@/lib/utils").Transaction[] = await fetchGovmapTransactions({
+              address: propertyData.address,
+              city: propertyData.city,
+              minRooms: Math.floor(propertyData.rooms) - 1,
+              maxRooms: Math.ceil(propertyData.rooms) + 1,
+            }).catch(() => []);
 
-        fetchHousingPriceIndex(propertyData.city).then((idx) => {
-          if (idx.monthlyData.length > 0) dataSources.push("הלמ\"ס — מדד מחירי דיור");
-          return idx;
-        }).catch(() => emptyIndex()),
+            if (govmapTx.length >= 3) {
+              dataSources.push("govmap.gov.il — עסקאות נדל\"ן NADLAN");
+              console.log(`Using ${govmapTx.length} Govmap transactions`);
+              return govmapTx;
+            }
 
-        fetchLocalityData(propertyData.city).then((loc) => {
-          if (loc.population > 0) dataSources.push("הלמ\"ס — נתוני יישוב");
-          return loc;
-        }).catch(() => emptyLocality()),
+            // Fallback to CKAN / data.gov.il
+            console.warn("Govmap returned < 3 results, falling back to CKAN");
+            const ckanTx = await fetchRealEstateTransactions({
+              city: propertyData.city,
+              street: propertyData.street,
+              gush: propertyData.gush,
+              minRooms: Math.floor(propertyData.rooms) - 1,
+              maxRooms: Math.ceil(propertyData.rooms) + 1,
+            }).catch(() => []);
+            if (ckanTx.length > 0) dataSources.push("data.gov.il — עסקאות נדל\"ן");
+            else missingData.push("עסקאות");
+            return ckanTx;
+          })(),
+          20000, [] as import("@/lib/utils").Transaction[]
+        ),
 
-        fetchPlanningData(propertyData.address, propertyData.gush, propertyData.helka).then((plan) => {
-          if (plan.activePlans.length > 0 || plan.hasUrbanRenewal)
-            dataSources.push("מנהל התכנון — תכניות בנייה");
-          return plan;
-        }).catch(() => emptyPlanning()),
+        withTimeout(
+          fetchHousingPriceIndex(propertyData.city).then((idx) => {
+            if (idx.monthlyData.length > 0) dataSources.push("הלמ\"ס — מדד מחירי דיור");
+            return idx;
+          }).catch(() => emptyIndex()),
+          6000, emptyIndex()
+        ),
+
+        withTimeout(
+          fetchLocalityData(propertyData.city).then((loc) => {
+            if (loc.population > 0) dataSources.push("הלמ\"ס — נתוני יישוב");
+            return loc;
+          }).catch(() => emptyLocality()),
+          6000, emptyLocality()
+        ),
+
+        withTimeout(
+          fetchPlanningData(propertyData.address, propertyData.gush, propertyData.helka).then((plan) => {
+            if (plan.activePlans.length > 0 || plan.hasUrbanRenewal)
+              dataSources.push("מנהל התכנון — תכניות בנייה");
+            return plan;
+          }).catch(() => emptyPlanning()),
+          6000, emptyPlanning()
+        ),
 
         coords
-          ? fetchNearbyAmenities(coords.lat, coords.lng).then((am) => {
-              if (am.schools.length > 0) dataSources.push("Google Places — שירותים");
-              return am;
-            }).catch(() => emptyAmenities())
+          ? withTimeout(
+              fetchNearbyAmenities(coords.lat, coords.lng).then((am) => {
+                if (am.schools.length > 0) dataSources.push("Google Places — שירותים");
+                return am;
+              }).catch(() => emptyAmenities()),
+              6000, emptyAmenities()
+            )
           : Promise.resolve(emptyAmenities()),
       ]);
 
@@ -177,9 +219,9 @@ export async function POST(req: NextRequest) {
       ? calculatePriceStats(analysis.comparables)
       : priceStats;
 
-    // Store report
+    // Store report (must await — Vercel terminates function after response is sent)
     const reportId = nanoid(10);
-    storeReport(reportId, {
+    await storeReport(reportId, {
       reportId,
       propertyData,
       analysis,
